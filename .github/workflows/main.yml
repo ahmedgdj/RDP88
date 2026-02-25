@@ -1,0 +1,93 @@
+name: RDP-Ubuntu
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Update system and install xrdp & desktop
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            xrdp xfce4 xfce4-goodies dbus-x11 x11-xserver-utils netcat-openbsd
+
+          echo "xfce4-session" > ~/.xsession
+
+          sudo sed -i 's/console/anybody/g' /etc/X11/Xwrapper.config || true
+          sudo systemctl enable xrdp
+          sudo systemctl restart xrdp
+
+      - name: Create RDP user on Ubuntu
+        run: |
+          PASSWORD=$(python3 << 'EOF'
+          import random, string
+          chars_upper   = string.ascii_uppercase
+          chars_lower   = string.ascii_lowercase
+          chars_digits  = string.digits
+          chars_special = "!@#$%^&*()-_=+[]{};:,.<>/?"
+          pwd = []
+          pwd += random.sample(chars_upper, 4)
+          pwd += random.sample(chars_lower, 4)
+          pwd += random.sample(chars_digits, 4)
+          pwd += random.sample(chars_special, 4)
+          random.shuffle(pwd)
+          password = "".join(pwd)
+          print(password)
+          EOF
+          )
+
+          echo "RDP_PASSWORD=${PASSWORD}" >> $GITHUB_ENV
+
+          sudo useradd -m -s /bin/bash rdp || true
+          echo "rdp:${PASSWORD}" | sudo chpasswd
+          sudo usermod -aG sudo rdp
+
+      - name: Install and configure Tailscale
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh
+
+          sudo tailscale up --authkey="${TS_AUTHKEY}" --hostname="gh-ubuntu-${GITHUB_RUN_ID}"
+
+          TS_IP=""
+          for i in {1..10}; do
+            TS_IP=$(tailscale ip -4 | head -n1)
+            if [ -n "$TS_IP" ]; then
+              echo "TAILSCALE_IP=$TS_IP" >> $GITHUB_ENV
+              break
+            fi
+            sleep 5
+          done
+
+          if [ -z "$TS_IP" ]; then
+            echo "Tailscale IP not assigned. Exiting."
+            exit 1
+          fi
+
+      - name: Verify xRDP port
+        run: |
+          echo "Tailscale IP: $TAILSCALE_IP"
+          if ! nc -zv "$TAILSCALE_IP" 3389; then
+            echo "Port 3389 is not reachable"
+            exit 1
+          fi
+          echo "Port 3389 is reachable!"
+
+      - name: Keep session alive
+        run: |
+          echo ""
+          echo "=== RDP ACCESS (Ubuntu) ==="
+          echo "Address: $TAILSCALE_IP"
+          echo "Username: rdp"
+          echo "Password: $RDP_PASSWORD"
+          echo "==========================="
+          echo ""
+          while true; do
+            echo "[$(date)] RDP (xRDP on Ubuntu) Active - cancel workflow to stop"
+            sleep 300
+          done
